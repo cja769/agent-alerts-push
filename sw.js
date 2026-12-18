@@ -1,6 +1,3 @@
-function target(s){try{const u=new URL(s);if(u.search||u.hash||u.username||u.password)return null;if(u.origin==='https://claude.ai'&&/^\/code\/session_[A-Za-z0-9_-]+$/.test(u.pathname))return u.href;if(['https://chatgpt.com','https://www.chatgpt.com'].includes(u.origin)&&/^\/(?:c|codex\/tasks)\/[A-Za-z0-9_-]+\/?$/.test(u.pathname))return u.href;}catch{}return null;}
-self.addEventListener('push',e=>{try{const d=e.data.json(),url=target(d.url);if(url&&/^[a-f0-9]{64}$/.test(d.id))e.waitUntil(self.registration.showNotification(d.title,{body:'Tap to open the conversation.',tag:d.id,data:{url}}));}catch{}});
-self.addEventListener('notificationclick',e=>{e.notification.close();const url=target(e.notification.data?.url);if(url)e.waitUntil(clients.openWindow(url));});
 self.addEventListener('install',e=>e.waitUntil(self.skipWaiting()));
 self.addEventListener('activate',e=>e.waitUntil(self.clients.claim()));
 function target(s){try{const u=new URL(s);if(u.search||u.hash||u.username||u.password)return null;if(u.origin==='https://claude.ai'&&/^\/code\/session_[A-Za-z0-9_-]+$/.test(u.pathname))return u;if(['https://chatgpt.com','https://www.chatgpt.com'].includes(u.origin)&&/^\/(?:c|codex\/tasks)\/[A-Za-z0-9_-]+\/?$/.test(u.pathname))return u;}catch{}return null;}
