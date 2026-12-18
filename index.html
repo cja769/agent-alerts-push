@@ -1,0 +1,10 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>Agent Alerts setup</title><style>body{margin:auto;padding:2rem;max-width:33rem;font:1.1rem/1.55 system-ui}button{font:inherit;padding:.65rem}textarea{width:100%;min-height:8rem}</style><h1>Agent Alerts</h1><p>Pair your Pixel to receive notifications that open the original agent session.</p><button id="enable" disabled>Enable alerts</button><p id="status" role="status">Loading…</p><textarea id="code" readonly hidden></textarea><button id="copy" hidden>Copy pairing code</button><script>
+const key='BMBXd4e4MFmi609hHnm6Z4Dh-uUs4LjE_8wR0bgB-we1SKFoEqETSYBUvbUUpkFptGEyo71k7Ruc9Fw0nYJCt7c';
+const btn=document.querySelector('#enable'), statusEl=document.querySelector('#status'), code=document.querySelector('#code'), copy=document.querySelector('#copy');
+async function init(){
+if(!('serviceWorker' in navigator)||!('PushManager' in window))throw Error('Open this page in Chrome on your Pixel.');
+await navigator.serviceWorker.register('./sw.js');const reg=await navigator.serviceWorker.ready;btn.disabled=false;statusEl.textContent='Tap Enable alerts to pair this phone.';
+btn.onclick=async()=>{try{if(await Notification.requestPermission()!=='granted')throw Error('Allow notifications for this site in Chrome.');let b=key.replace(/-/g,'+').replace(/_/g,'/');let a=Uint8Array.from(atob(b.padEnd(Math.ceil(b.length/4)*4,'=')),c=>c.charCodeAt(0));const s=await reg.pushManager.getSubscription()||await reg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:a});code.value=JSON.stringify(s);code.hidden=false;copy.hidden=false;statusEl.textContent='Copy this pairing code to your Mac. Keep it private.';}catch(e){statusEl.textContent=e.message;}};
+copy.onclick=async()=>{try{await navigator.clipboard.writeText(code.value);statusEl.textContent='Pairing code copied.';}catch{code.select();}};
+}init().catch(e=>statusEl.textContent=e.message);
+</script></html>
