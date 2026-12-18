@@ -1,0 +1,175 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src https://ntfy.sh; base-uri 'none'; form-action 'none'">
+<title>Agent Voice</title>
+<style>
+:root{color-scheme:dark;font:16px system-ui;background:#101318;color:#f5f6f8}body{max-width:37rem;margin:0 auto;padding:1.5rem 1rem 2rem}h1{font-size:2rem;margin:.3em 0}p{line-height:1.5;color:#c3c8d4}button,select,textarea{font:inherit;border-radius:.65rem;border:1px solid #50596a;background:#252c36;color:#fff;padding:.7rem}textarea,select{box-sizing:border-box;width:100%;margin:.45rem 0}textarea{min-height:6rem}button{margin:.2rem .35rem .2rem 0;cursor:pointer}button:disabled{opacity:.48;cursor:default}button.primary{background:#d6ff9b;color:#203000;border-color:#d6ff9b;font-weight:650}section{padding:1rem;margin:1rem 0;background:#181e27;border-radius:.9rem}li{line-height:1.5;margin:.4em 0}a{color:#b9d7ff}small{color:#c3c8d4}#latest{white-space:pre-wrap}label{display:block;font-weight:600}
+</style>
+<main>
+<h1>Agent Voice</h1>
+<p>Hear Claude updates while this page is open, then speak a follow-up to the same session.</p>
+<p id="status" role="status">Checking pairing…</p>
+<button id="start" class="primary" disabled>Start voice session</button><button id="stop" disabled>Stop</button>
+<section>
+<label for="target">Claude session</label>
+<select id="target"><option value="">No session selected</option></select>
+<p id="latest" aria-live="polite">No new updates.</p>
+<a id="open" hidden>Open this session in Claude</a>
+</section>
+<section>
+<label for="draft">Your follow-up</label>
+<textarea id="draft" maxlength="900" placeholder="Speak or type a follow-up, then confirm it."></textarea>
+<button id="voice" disabled>Dictate</button><button id="send" class="primary" disabled>Send follow-up</button><button id="confirm" disabled>Confirm by voice</button>
+<p id="reply" role="status"></p>
+<small>Approvals and Claude’s multiple-choice cards stay in Claude. Keep this page open for spoken updates. Leaving it stops new readouts.</small>
+</section>
+<button id="forget">Unpair this phone</button>
+</main>
+<script>
+const transport='https://ntfy.sh', $=id=>document.getElementById(id), enc=new TextEncoder(), dec=new TextDecoder();
+const sessionId=/^session_[A-Za-z0-9_-]{8,120}$/;
+let keys={}, topics={}, channel, isActive=false, paired=false, ackTimer, pingTimer, currentRequest, waiting=false, userChanged=false, localTts, wake, recognizer, heartbeat, epoch=0, appReady=false, draftTarget=null;const seen=new Set(),labels=new Map();
+const b64=bytes=>btoa(String.fromCharCode(...bytes)).replaceAll('+','-').replaceAll('/','_').replace(/=+$/,'');
+const unwrap=s=>Uint8Array.from(atob(s.replaceAll('-','+').replaceAll('_','/')),c=>c.charCodeAt(0));
+const hex=bytes=>[...bytes].map(b=>b.toString(16).padStart(2,'0')).join('');
+const newId=()=>hex(crypto.getRandomValues(new Uint8Array(16)));
+async function init(){
+ const fresh=location.hash.slice(1), key=fresh||localStorage.getItem('agentVoicePair');
+ if(fresh)history.replaceState(null,'',location.pathname);
+ if(!key||!/^[-_A-Za-z0-9]{43}$/.test(key)){ $('status').textContent='Open your private pairing link on this phone.';return}
+ const raw=unwrap(key); if(raw.length!==32)throw new Error('Pairing key did not validate');
+ const mac=await crypto.subtle.importKey('raw',raw,{name:'HMAC',hash:'SHA-256'},false,['sign']);
+ const calc=s=>crypto.subtle.sign('HMAC',mac,enc.encode(s));
+ for(const dir of ['up','down']){
+  topics[dir]='av-'+hex(new Uint8Array(await calc('voice/topic/'+dir)));
+  keys[dir]=await crypto.subtle.importKey('raw',await calc('voice/key/'+dir),'AES-GCM',false,['encrypt','decrypt']);
+ }
+ localStorage.setItem('agentVoicePair',key);paired=true;
+ $('status').textContent='Paired on this device. Start to connect to the Mac.';$('start').disabled=false;
+}
+async function pack(dir,data){
+ const iv=crypto.getRandomValues(new Uint8Array(12)), body=new Uint8Array(await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:enc.encode('agent-voice/v1/'+dir)},keys[dir],enc.encode(JSON.stringify(data))));
+ const out=new Uint8Array(iv.length+body.length);out.set(iv);out.set(body,iv.length);return b64(out);
+}
+async function unpack(dir,s){
+ if(typeof s!=='string'||s.length>5500)throw new Error('Invalid message');
+ const raw=unwrap(s);
+ const plain=await crypto.subtle.decrypt({name:'AES-GCM',iv:raw.slice(0,12),additionalData:enc.encode('agent-voice/v1/'+dir)},keys[dir],raw.slice(12));
+ return JSON.parse(dec.decode(plain));
+}
+async function post(d){
+ const r=await fetch(transport+'/'+topics.up,{method:'POST',headers:{'Content-Type':'text/plain'},body:await pack('up',d),cache:'no-store',signal:AbortSignal.timeout(10000)});
+ if(!r.ok)throw new Error('Could not send to the Mac');
+}
+function speech(text){
+ if(!isActive||document.hidden)return;
+ try{
+  localTts=speechSynthesis.getVoices().find(v=>v.localService&&/^en/i.test(v.lang));
+  if(!localTts){$('status').textContent='Connected. Enable an offline English voice in Android text-to-speech settings for readouts.';return}
+  const u=new SpeechSynthesisUtterance(text);u.voice=localTts;u.lang=localTts.lang;u.rate=1.03;speechSynthesis.speak(u);
+ }catch{}
+}
+function add(s){
+ if(!sessionId.test(s.session))return;
+ const name=String(s.name||'Claude session').slice(0,70);
+ labels.set(s.session,name);
+ let o=[...$('target').options].find(o=>o.value===s.session);
+ if(!o){o=new Option(name,s.session);$('target').add(o)}else o.text=name;
+}
+function controls(){
+ const target=draftTarget||$('target').value, can=appReady&&sessionId.test(target)&&!waiting&&!currentRequest&&isActive;
+ const builtIn=window.SpeechRecognition||window.webkitSpeechRecognition;
+ $('voice').disabled=!can||!builtIn; $('confirm').disabled=!can||!builtIn||!$('draft').value.trim();$('send').disabled=!can||!$('draft').value.trim();
+ $('open').hidden=!sessionId.test($('target').value);
+ if(!$('open').hidden)$('open').href='claude://code/'+$('target').value;
+}
+async function incoming(e,token){
+ try{
+  const d=await unpack('down',JSON.parse(e.data).message);
+  if(!isActive||epoch!==token||Math.abs(Date.now()-d.at)>125000||seen.has(d.id))return;
+  seen.add(d.id);if(seen.size>250)seen.delete(seen.values().next().value);
+  if(d.type==='ready'&&d.idRef===heartbeat){
+   appReady=true;clearTimeout(ackTimer);$('status').textContent='Connected to your Mac.';
+   for(const s of d.sessions||[])add(s);
+   if($('target').options.length===2&&!userChanged)$('target').selectedIndex=1;
+   controls();
+  }else if(d.type==='event'&&sessionId.test(d.session)){
+   add(d); if(!$('draft').value.trim()&&!waiting&&!userChanged)$('target').value=d.session;
+   const name=labels.get(d.session);
+   const line=name+': '+({done:'Turn ready.',question:'Has a question. Open Claude to answer its card.',permission:'Needs permission. Approve in Claude.',failed:'Stopped with an error.'}[d.kind]||'Update.');
+   const announcement=line+(d.summary?' '+String(d.summary).slice(0,480):'');
+   $('latest').textContent=announcement;speech(announcement);controls();
+  }else if(d.type==='ack'&&d.idRef===currentRequest&&(!d.session||d.session===draftTarget)){
+   if(d.state==='posted'){waiting=false;$('reply').textContent='Posted to Claude’s inbox. Waiting for the session to acknowledge.'}
+   if(d.state==='received'){waiting=false;$('reply').textContent='Claude received your follow-up.';$('draft').value='';draftTarget=null;speech('Claude received your follow-up.')}
+   if(d.state==='error'){waiting=false;$('reply').textContent=String(d.message||'Could not deliver.');currentRequest=null;}
+   controls();
+  }
+ }catch{}
+}
+async function hello(){
+ heartbeat=newId();const at=Date.now();
+ try{await post({type:'hello',id:heartbeat,at}); ackTimer=setTimeout(()=>{if(!appReady)$('status').textContent='No answer from the Mac. Check that it is awake and connected.'},17000)}
+ catch{$('status').textContent='Could not reach the voice transport.'}
+}
+async function start(){
+ if(!paired||isActive)return;isActive=true;appReady=false;const token=++epoch;
+ $('start').disabled=true;$('stop').disabled=false;$('status').textContent='Connecting to your Mac…';
+ speech('Agent Voice is on.');
+ try{wake=await navigator.wakeLock?.request('screen')}catch{}
+ channel=new EventSource(transport+'/'+topics.down+'/sse');
+ channel.addEventListener('message',e=>incoming(e,token));
+ channel.onopen=hello;
+ channel.onerror=()=>{$('status').textContent='Reconnecting…';appReady=false;controls()};
+ pingTimer=setInterval(()=>{if(!document.hidden&&channel?.readyState===1)hello()},10*60000);
+}
+async function stop(){
+ if(!isActive)return;
+ isActive=false;appReady=false;epoch++;channel?.close();recognizer?.abort();speechSynthesis.cancel();clearInterval(pingTimer);clearTimeout(ackTimer);wake?.release();
+ $('status').textContent='Voice session stopped.';$('start').disabled=false;$('stop').disabled=true;controls();
+ try{await post({type:'close',id:newId(),at:Date.now()})}catch{}
+}
+function listen(confirm){
+ const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
+ if(!SR)return;
+ if(!draftTarget)draftTarget=$('target').value;
+ const r=new SR(); recognizer=r;r.lang='en-US';r.continuous=false;r.interimResults=false;
+ if(!('processLocally' in r)){
+  $('reply').textContent='Offline speech is unavailable in this browser. Use the keyboard microphone or type your reply.';return;
+ }
+ r.processLocally=true;
+ r.onresult=e=>{
+  const spoken=String(e.results?.[0]?.[0]?.transcript||'').trim();
+  if(confirm){
+   if(/^send (?:this |my )?reply[.!]?$/i.test(spoken))send();
+   else $('reply').textContent='Not sent. Say “send reply” or tap Send follow-up.';
+  }else if(spoken){
+   $('draft').value=spoken.slice(0,900);$('reply').textContent='Replying to '+(labels.get(draftTarget)||'Claude')+'. Review or confirm by voice.';
+   speech('I heard: '+$('draft').value+'. Tap confirm by voice and say send reply, or use the send button.');controls();
+  }
+ };
+ r.onerror=e=>{
+  if(e.error==='language-not-supported'&&typeof SR.install==='function'){
+   $('reply').textContent='Downloading the offline English speech pack; try Dictate again when ready.';
+   SR.install({langs:['en-US']}).then(ok=>{$('reply').textContent=ok?'Offline speech is ready. Tap Dictate again.':'Offline speech pack unavailable. Use the keyboard microphone or type.'}).catch(()=>{$('reply').textContent='Use the keyboard microphone or type your reply.'});
+  } else if(e.error!=='aborted') $('reply').textContent='Couldn’t hear that. You can use the keyboard microphone or type.';
+ };
+ speechSynthesis.cancel();
+ try{r.start();$('reply').textContent=confirm?'Say “send reply” to confirm.':'Listening…'}catch{$('reply').textContent='Couldn’t open the microphone.'}
+}
+async function send(){
+ const session=draftTarget||$('target').value, text=$('draft').value.trim();
+ if(waiting||currentRequest||!appReady||!sessionId.test(session)||!text)return;
+ waiting=true;draftTarget=session;const id=newId();currentRequest=id;controls();
+ $('reply').textContent='Sending to '+(labels.get(session)||'Claude')+'…';
+ try{await post({type:'reply',id,at:Date.now(),session,text});
+  setTimeout(()=>{if(currentRequest===id&&$('draft').value.trim()){$('reply').textContent='No receipt yet. Check the Claude session before resending.';waiting=false;controls()}},22000);
+ }catch{waiting=false;$('reply').textContent='Send could not be verified. Check the Claude session before resending.';controls()}
+}
+$('start').onclick=start;$('stop').onclick=stop;$('voice').onclick=()=>listen(false);$('confirm').onclick=()=>listen(true);$('send').onclick=send;
+$('target').onchange=()=>{userChanged=true;if($('draft').value.trim()){ $('reply').textContent='Keep the draft for its original session, or clear it to change recipients.';}else draftTarget=null;controls()};
+$('draft').oninput=()=>{if(!$('draft').value.trim()&&!waiting){currentRequest=null;draftTarget=null;}else if(!draftTarget)draftTarget=$('target').value;if($('draft').value.trim()&&draftTarget&&!currentRequest)$('reply').textContent='Replying to '+(labels.get(draftTarget)||'Claude')+'.';controls()};
+$('forget').onclick=()=>{stop();localStorage.removeItem('agentVoicePair');location.reload()};
+init().catch(()=>{$('status').textContent='Pairing did not work. Check your private link.'});
+</script></html>
